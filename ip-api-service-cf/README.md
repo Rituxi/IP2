@@ -43,6 +43,12 @@ Cloudflare Worker `rituxip` 的正式地址为 `https://dyna.qzz.io`。IN 继续
 
 时间和机型接口公开，仅接受 `GET`，其他方法返回 `405` 和 `Allow: GET`。
 
+## Cloudflare WAF（2026-12-27）
+
+`dyna.qzz.io` 和 `rituxi.dpdns.org` 各自在同名站点维护 `rituxip_routes_v1`。仅保留首页、健康检查、校时、机型和 IP 查询的 GET、HEAD、OPTIONS，以及证书和 Cloudflare 保留路径。接口自身的方法校验继续生效，新增路由时检查两个站点。
+
+`dyna.qzz.io` 的 `rituxip_public_v1` 合计校时和机型 GET。同一边缘节点的同一 IP 在 10 秒内超过 120 次时，拦截匹配的请求 10 秒。IN 使用的 `rituxi.dpdns.org/api/lookup` 不计入。回退时只暂停目标站点的对应规则。
+
 ## 本地检查与发布
 
 在 `ip-api-service-cf` 目录使用 Node.js 22 或更高版本。
