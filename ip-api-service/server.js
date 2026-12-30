@@ -1,41 +1,28 @@
 import express from 'express';
-import { IPv4, IPv6, loadContentFromFile, newWithBuffer, parseIP } from 'ip2region.js';
+import { Header, IPv4, IPv6, loadContentFromFile, newWithBuffer, parseIP, versionFromHeader } from 'ip2region.js';
 import { isIP } from 'node:net';
+import { pathToFileURL } from 'node:url';
 
-const app = express();
+export const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
 const AUTH_TOKEN = process.env.AUTH_TOKEN || '';
 
-let v4Searcher = null;
-let v6Searcher = null;
+const v4Searcher = loadSearcher(IPv4, process.env.IP2REGION_V4_DB || './data/ip2region_v4.xdb');
+const v6Searcher = loadSearcher(IPv6, process.env.IP2REGION_V6_DB || './data/ip2region_v6.xdb');
 
-function initSearchers() {
-  const v4DbPath = process.env.IP2REGION_V4_DB || './data/ip2region_v4.xdb';
-  const v6DbPath = process.env.IP2REGION_V6_DB || './data/ip2region_v6.xdb';
-
+function loadSearcher(version, dbPath) {
   try {
-    const v4Buffer = loadContentFromFile(v4DbPath);
-    v4Searcher = newWithBuffer(IPv4, v4Buffer);
-    console.log(`IPv4 xdb loaded: ${(v4Buffer.length / 1024 / 1024).toFixed(2)} MB`);
+    const buffer = loadContentFromFile(dbPath);
+    const header = new Header(buffer);
+    if (versionFromHeader(header) !== version || header.endIndexPtr + version.indexSize !== buffer.length) {
+      throw new Error('Wrong or incomplete xdb file');
+    }
+    return newWithBuffer(version, buffer);
   } catch (e) {
-    console.error('Failed to load IPv4 xdb:', e.message);
+    console.error(`Failed to load ${version.name} xdb:`, e.message);
+    return null;
   }
-
-  try {
-    const v6Buffer = loadContentFromFile(v6DbPath);
-    v6Searcher = newWithBuffer(IPv6, v6Buffer);
-    console.log(`IPv6 xdb loaded: ${(v6Buffer.length / 1024 / 1024).toFixed(2)} MB`);
-  } catch (e) {
-    console.error('Failed to load IPv6 xdb:', e.message);
-  }
-}
-
-function detectIpVersion(ip) {
-  const version = isIP(ip);
-  if (version === 4) return 4;
-  if (version === 6) return 6;
-  return 0;
 }
 
 function parseRegion(regionStr) {
@@ -72,7 +59,8 @@ function formatLocation(region) {
     city = city.replace(/^中国/, '').replace(/市$/, '').trim();
   }
 
-  return [province, city].filter(Boolean).join(' ') || region.country || '';
+  const parts = [province, city].filter((part) => part && part !== '0');
+  return [...new Set(parts)].join(' ') || (region.country === '0' ? '' : region.country);
 }
 
 function checkAuth(req) {
@@ -82,28 +70,32 @@ function checkAuth(req) {
 }
 
 app.get('/api/lookup', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   if (!checkAuth(req)) {
     return res.status(401).json({ error: 'UNAUTHORIZED' });
   }
 
-  const ip = String(req.query.ip || '').trim();
+  const ip = typeof req.query.ip === 'string' ? req.query.ip.trim() : '';
 
   if (!ip) {
     return res.status(400).json({ error: 'MISSING_IP', message: '请提供 ip 参数，例如 /api/lookup?ip=8.8.8.8' });
   }
 
-  const version = detectIpVersion(ip);
-  if (version === 0) {
+  const version = isIP(ip);
+  if (!version || ip.includes('%')) {
     return res.status(400).json({ error: 'INVALID_IP', message: `无效的 IP 地址: ${ip}` });
   }
 
-  const searcher = version === 6 ? v6Searcher : v4Searcher;
-  if (!searcher) {
-    return res.status(503).json({ error: 'SERVICE_UNAVAILABLE', message: `IPv${version} 查询未初始化` });
-  }
-
   try {
-    const regionStr = await searcher.search(ip);
+    // Canonicalize IPv6 before passing compressed and mixed forms to ip2region.js.
+    const literal = version === 6 ? new URL(`http://[${ip}]/`).hostname.slice(1, -1) : ip;
+    const bytes = parseIP(literal);
+    const mapped = version === 6 && bytes.subarray(0, 12).toString('hex') === '00000000000000000000ffff';
+    const searcher = version === 4 || mapped ? v4Searcher : v6Searcher;
+    if (!searcher) {
+      return res.status(503).json({ error: 'SERVICE_UNAVAILABLE', message: `IPv${mapped ? 4 : version} 查询未初始化` });
+    }
+    const regionStr = await searcher.search(mapped ? bytes.subarray(12) : bytes);
     const region = parseRegion(regionStr);
 
     res.json({
@@ -113,14 +105,15 @@ app.get('/api/lookup', async (req, res) => {
       location: formatLocation(region),
       raw: regionStr,
     });
-  } catch (e) {
-    res.status(500).json({ error: 'LOOKUP_FAILED', message: e.message });
+  } catch {
+    res.status(500).json({ error: 'LOOKUP_FAILED', message: 'IP 数据查询异常' });
   }
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
+  const ready = v4Searcher && v6Searcher;
+  res.set('Cache-Control', 'no-store').status(ready ? 200 : 503).json({
+    status: ready ? 'ok' : 'unavailable',
     ipv4: v4Searcher !== null,
     ipv6: v6Searcher !== null,
   });
@@ -135,8 +128,8 @@ app.get('/', (req, res) => {
   });
 });
 
-initSearchers();
-
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`IP2Region API running on http://localhost:${PORT}`);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`IP2Region API running on http://localhost:${PORT}`);
+  });
+}

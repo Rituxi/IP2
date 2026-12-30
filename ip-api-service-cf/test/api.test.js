@@ -102,7 +102,9 @@ test('time and model lookup remain public with R2 unavailable and IP auth config
   const readR2 = t.mock.method(bucket, 'get');
   const env = { DB_BUCKET: bucket, AUTH_TOKEN: 'test-token' };
 
-  await assert.rejects(request('/api/lookup?ip=8.8.8.8&token=test-token', env), /R2 unavailable/);
+  await assertJson(await request('/api/lookup?ip=8.8.8.8&token=test-token', env), 503, {
+    错误: '服务不可用', 说明: 'IPv4 数据库未加载',
+  }, 'no-store');
   assert.equal(readR2.mock.callCount(), 1);
 
   const res = await request('/api/time', env);
@@ -120,6 +122,31 @@ test('time and model lookup remain public with R2 unavailable and IP auth config
   assert.equal(outbound.mock.callCount(), 0);
 });
 
+test('malformed IP literals are rejected before opening either R2 object', async () => {
+  let reads = 0;
+  const env = { DB_BUCKET: { async get() { reads++; return null; } } };
+  for (const ip of ['113.118.113.77foo', '1.2.3.4.5', '999.1.1.1', '1.2.03.4',
+    '1:2:3', '2001:db8:1:2:3:4:5:6:7', '2001::1::2', 'f00g::1', '::ffff:999.0.0.1']) {
+    await assertJson(await request('/api/lookup?ip=' + encodeURIComponent(ip), env), 400, {
+      错误: '无效IP', 说明: '无效的 IP 地址: ' + ip,
+    }, 'no-store');
+  }
+  assert.equal(reads, 0);
+});
+
+test('health reflects missing or incomplete data without caching failures', async () => {
+  const env = { DB_BUCKET: {
+    async get(key) {
+      if (key === 'ip2region_v6.xdb') throw new Error('R2 unavailable');
+      return { arrayBuffer: async () => new ArrayBuffer(1024) };
+    },
+  } };
+  await assertJson(await request('/api/health', env), 503, {
+    状态: '未就绪', IPv4已就绪: false, IPv6已就绪: false,
+    IPv4数据更新时间: '未加载', IPv6数据更新时间: '未加载',
+  }, 'no-store');
+});
+
 test('IP retains the IN response, both token inputs, and existing R2 loading behavior', async () => {
   const cache = 'public, max-age=3600';
   const v4 = '/api/lookup?ip=113.118.113.77';
@@ -134,19 +161,19 @@ test('IP retains the IN response, both token inputs, and existing R2 loading beh
 
   await assertJson(await request(v4, protectedEnv), 401, {
     错误: '未授权', 说明: '认证失败，请提供正确的token',
-  }, cache);
+  }, 'no-store');
   await assertJson(await request(`${v4}&token=test-token`, protectedEnv, {
     headers: { Authorization: 'Bearer wrong' },
-  }), 401, { 错误: '未授权', 说明: '认证失败，请提供正确的token' }, cache);
+  }), 401, { 错误: '未授权', 说明: '认证失败，请提供正确的token' }, 'no-store');
   await assertJson(await request('/api/lookup', protectedEnv, {
     headers: { Authorization: 'Bearer test-token' },
-  }), 400, { 错误: '缺少IP', 说明: '请提供 ip 参数，例如 /api/lookup?ip=8.8.8.8' }, cache);
+  }), 400, { 错误: '缺少IP', 说明: '请提供 ip 参数，例如 /api/lookup?ip=8.8.8.8' }, 'no-store');
   await assertJson(await request('/api/lookup?ip=abc', {}), 400, {
     错误: '无效IP', 说明: '无效的 IP 地址: abc',
-  }, cache);
+  }, 'no-store');
   await assertJson(await request(v4, { DB_BUCKET: { async get() { return null; } } }), 503, {
     错误: '服务不可用', 说明: 'IPv4 数据库未加载',
-  }, cache);
+  }, 'no-store');
 
   const loadedKeys = [];
   const uploaded = new Date('2026-04-13T01:36:00.000Z');
@@ -166,10 +193,25 @@ test('IP retains the IN response, both token inputs, and existing R2 loading beh
   assert.deepEqual(loadedKeys, ['ip2region_v4.xdb']);
 
   const authenticated = { ...env, AUTH_TOKEN: 'test-token' };
-  await assertJson(await request(`${v4}&token=test-token`, authenticated), 200, expectedV4, cache);
+  await assertJson(await request(`${v4}&token=test-token`, authenticated), 200, expectedV4, 'no-store');
   await assertJson(await request(v6, authenticated, {
     headers: { Authorization: 'Bearer test-token' },
-  }), 200, expectedV6, cache);
+  }), 200, expectedV6, 'no-store');
+  for (const ip of ['::ffff:113.118.113.77', '::ffff:7176:714d', '0:0:0:0:0:ffff:7176:714d']) {
+    await assertJson(await request('/api/lookup?ip=' + encodeURIComponent(ip), env), 200, {
+      ...expectedV4, ip, 版本: 6,
+    }, cache);
+  }
+  const regionFor = async (ip) => {
+    const res = await request('/api/lookup?ip=' + encodeURIComponent(ip), env);
+    assert.equal(res.status, 200);
+    return (await res.json()).原始数据;
+  };
+  assert.equal(await regionFor('240e:3b7:3272:d8d0:db09:3:4::'), await regionFor('240e:3b7:3272:d8d0:db09:3:4:0'));
+  assert.equal(await regionFor('2001:4860:4860::8888'), await regionFor('2001:4860:4860:0:0:0:0:8888'));
+  const sparse = await (await request('/api/lookup?ip=8.8.8.8', env)).json();
+  assert.equal(sparse.位置, 'California');
+  assert.equal(sparse.原始数据, 'United States|California|0|Google LLC|US');
   assert.deepEqual(loadedKeys, ['ip2region_v4.xdb', 'ip2region_v6.xdb']);
 
   const readiness = {
@@ -178,6 +220,6 @@ test('IP retains the IN response, both token inputs, and existing R2 loading beh
   };
   await assertJson(await request('/', env), 200, {
     服务: 'ip2region-api', 用法: '/api/lookup?ip=8.8.8.8', ...readiness,
-  }, cache);
-  await assertJson(await request('/api/health', env), 200, { 状态: '正常', ...readiness }, cache);
+  }, 'no-store');
+  await assertJson(await request('/api/health', env), 200, { 状态: '正常', ...readiness }, 'no-store');
 });

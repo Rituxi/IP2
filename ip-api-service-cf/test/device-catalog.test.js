@@ -259,7 +259,11 @@ test('Worker lazily checks R2, refreshes cached data and keeps the last good ver
 
   data = buildCatalog(SAMPLE, REVISION, START.toISOString());
   moveClock(30_000);
-  const first = await model('vivo', 'V2408A');
+  const [first, apple, samsung] = await Promise.all([
+    model('vivo', 'V2408A'), payload('Apple', 'iPhone17,1'), payload('Samsung', 'SM-S9280'),
+  ]);
+  assert.equal(apple.displayName, 'iPhone 16 Pro');
+  assert.equal(samsung.displayName, 'Galaxy S24 Ultra');
   assert.deepEqual(await first.json(), { ok: true, matched: true, displayName: 'iQOO 13' });
   assert.equal(first.headers.get('Cache-Control'), 'public, max-age=300');
   assert.match(first.headers.get('Link'), /MobileModels.*license/);
@@ -281,12 +285,14 @@ test('Worker lazily checks R2, refreshes cached data and keeps the last good ver
   assert.equal(reads, 2);
 
   moveClock(330_000);
-  await payload('iQOO', 'V2408A');
+  await Promise.all([payload('iQOO', 'V2408A'), payload('Apple', 'A3294')]);
   assert.equal(reads, 3);
   assert.equal(bodyReads, 1);
   failRead = true;
   moveClock(630_000);
-  const stale = await model('iQOO', 'V2408A');
+  const [stale, staleApple] = await Promise.all([model('iQOO', 'V2408A'), model('Apple', 'A3294')]);
+  assert.equal(staleApple.headers.get('Cache-Control'), 'no-store');
+  assert.equal((await staleApple.json()).displayName, 'iPhone 16 Pro');
   assert.equal((await stale.json()).displayName, 'iQOO 13');
   assert.equal(stale.headers.get('Cache-Control'), 'no-store');
   assert.equal(reads, 4);

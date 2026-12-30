@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   update:
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -79,6 +80,20 @@ jobs:
 
           echo "Downloaded: IPv4 $((V4_SIZE/1048576))MB, IPv6 $((V6_SIZE/1048576))MB"
 
+      - uses: actions/setup-node@v7
+        if: steps.check.outputs.has_update == '1'
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Check both databases and install locked Wrangler
+        if: steps.check.outputs.has_update == '1'
+        working-directory: ip-api-service-cf
+        run: |
+          node scripts/validate-ip-data.js ../data
+          npm ci --include=dev --ignore-scripts
+          node --test test/api.test.js
+
       - name: Upload files to Cloudflare R2
         if: steps.check.outputs.has_update == '1'
         working-directory: ip-api-service-cf
@@ -92,9 +107,8 @@ jobs:
             echo "::error::Cloudflare R2 upload credentials are not configured."
             exit 1
           fi
-          npm install -g wrangler
-          npx wrangler r2 object put ip2region-db/ip2region_v4.xdb --file ../data/ip2region_v4.xdb --remote --config wrangler.toml
-          npx wrangler r2 object put ip2region-db/ip2region_v6.xdb --file ../data/ip2region_v6.xdb --remote --config wrangler.toml
+          npx --no-install wrangler r2 object put ip2region-db/ip2region_v4.xdb --file ../data/ip2region_v4.xdb --remote --config wrangler.toml
+          npx --no-install wrangler r2 object put ip2region-db/ip2region_v6.xdb --file ../data/ip2region_v6.xdb --remote --config wrangler.toml
 
       - name: Save and push last commit marker
         if: steps.check.outputs.has_update == '1'

@@ -22,9 +22,11 @@ Cloudflare Worker `rituxip` 的正式地址为 `https://dyna.qzz.io`。IN 继续
 }
 ```
 
-响应缓存 1 小时。若配置 `AUTH_TOKEN`，可通过 `Authorization: Bearer <token>` 或 `token` 参数鉴权。IN 当前调用不带 token，优先读取 `位置`，生产发布沿用现有鉴权配置。
+无效地址返回 `400`，对应的 IP 库无法加载时返回 `503`。IPv4 映射地址（如 `::ffff:113.118.113.77`）按 IPv4 查询，响应保留原地址和版本 6。`位置` 去掉省市的重复项和占位符 `0`，原始字段保持不变。
 
-`GET /api/health` 和 `GET /` 会预加载两份 xdb。查看 `IPv4已就绪`、`IPv6已就绪` 和数据更新时间可确认 R2 数据是否已载入。
+公开查询成功时缓存 1 小时，鉴权模式和错误响应使用 `no-store`。若配置 `AUTH_TOKEN`，可通过 `Authorization: Bearer <token>` 或 `token` 参数鉴权。IN 当前调用不带 token，优先读取 `位置`，生产发布沿用现有鉴权配置。
+
+`GET /api/health` 和 `GET /` 会预加载两份 xdb，并返回当前实例的就绪状态和文件上传时间，响应不缓存。任一份缺失、格式错误或读取失败时，健康检查返回 `503` 和“未就绪”。另一份正常的库仍可查询。首页保留 `200` 和使用说明。
 
 ### 台北日期与时间戳
 
@@ -51,7 +53,7 @@ Cloudflare Worker `rituxip` 的正式地址为 `https://dyna.qzz.io`。IN 继续
 
 ## 本地检查与发布
 
-在 `ip-api-service-cf` 目录使用 Node.js 22 或更高版本。
+在 `ip-api-service-cf` 目录使用 Node.js 22.19 或更高版本。
 
 ```powershell
 npm ci
@@ -67,11 +69,12 @@ Cloudflare 缓存规则若覆盖了响应头，需要让 `/api/time` 绕过缓�
 
 ### IP 数据
 
-`.github/workflows/update-data.yml` 每周一台北时间 11:00 检查 ip2region 上游，有更新时上传两份 xdb 到 `ip2region-db`。也可在 Actions 手动触发。
+`.github/workflows/update-data.yml` 每周一台北时间 11:00 计划检查 ip2region 上游，也可在默认分支手动触发。有更新时，按同一上游提交下载两份 xdb，核对格式、地址类型和索引长度，并用 Worker 分别试查。校验和接口测试通过后，使用锁定版本的 Wrangler 上传到 `ip2region-db`。两份都上传成功后才更新 `.last-commit`。
 
 手动更新时，下载新的 xdb 到当前目录的 `data/`，在确认目标账号后上传。Worker 在下次冷启动时读取新对象，可通过 `/api/health` 查看上传时间。 [ip2region 数据](https://github.com/lionsoul2014/ip2region/tree/master/data)
 
 ```powershell
+node scripts/validate-ip-data.js data
 npx wrangler r2 object put ip2region-db/ip2region_v4.xdb --file data/ip2region_v4.xdb --remote
 npx wrangler r2 object put ip2region-db/ip2region_v6.xdb --file data/ip2region_v6.xdb --remote
 ```
@@ -82,7 +85,7 @@ GitHub Actions 的 `Update Device Models` 每天台北时间 10:17 检查 `model
 
 任务用 GitHub Actions 自带的只读 `GITHUB_TOKEN` 依次查询版本和许可。仅 GitHub API 收到该凭据。遇到明确的限流响应，每个请求最多等 90 秒、重试一次。等待时间过长、重试仍失败或许可变更时，任务报错并保留原字典。本地校验可不设凭据。
 
-生产配置使用 `MOBILEMODELS_ENABLED = "true"`，GitHub 仓库变量 `MOBILEMODELS_PRODUCTION_ENABLED` 设为 `true`。IP 和机型同步共用 `CLOUDFLARE_ACCOUNT_ID` 和有 R2 读写权限的 `CLOUDFLARE_API_TOKEN`。Worker 按需读取机型字典，每 5 分钟检查更新。读取失败时沿用实例内的旧字典，响应禁止缓存，30 秒后重试。更新字典无需重新部署 Worker。
+生产配置使用 `MOBILEMODELS_ENABLED = "true"`，GitHub 仓库变量 `MOBILEMODELS_PRODUCTION_ENABLED` 设为 `true`。IP 和机型同步共用 `CLOUDFLARE_ACCOUNT_ID` 和有 R2 读写权限的 `CLOUDFLARE_API_TOKEN`。机型任务先运行字典测试，再执行同步。Worker 按需读取机型字典，每 5 分钟检查更新，同一实例的并发查询共用一次读取。读取失败时沿用实例内的旧字典，响应禁止缓存，30 秒后重试。更新字典无需重新部署 Worker。
 
 字典只导入手机，按完整型号匹配。`V2408A` 可用 `vivo` 或 `iQOO` 查询。已知等价的中英文名合并，有多个候选时返回未命中。 [小米智利监管列表](https://www.mi.com/cl/regulatoryinfo/subtel/) · [Motorola 合规声明](https://en-emea.support.motorola.com/app/answers/detail/a_id/167829/p/11132)
 

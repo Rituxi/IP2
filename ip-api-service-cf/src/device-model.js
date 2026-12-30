@@ -30,25 +30,28 @@ function buildIndex(sources) {
 const modelsByBrand = buildIndex([apple, ...android]);
 
 let catalogCache = { catalog: null, etag: undefined, uploadedAt: 0, expiresAt: 0, checkAfter: 0 };
+let refreshInFlight = null;
 
-async function loadCatalog(bucket) {
-  const previous = catalogCache;
-  if (Date.now() < previous.checkAfter) return previous;
+function loadCatalog(bucket) {
+  if (Date.now() < catalogCache.checkAfter) return catalogCache;
+  // Several different devices in a backup list can need the same R2 object at once.
+  refreshInFlight ??= refreshCatalog(bucket, catalogCache).finally(() => { refreshInFlight = null; });
+  return refreshInFlight;
+}
 
+async function refreshCatalog(bucket, previous) {
   try {
     const object = await bucket.get(CATALOG_KEY, previous.etag ? { onlyIf: { etagDoesNotMatch: previous.etag } } : undefined);
     if (!object) throw new Error('Device catalog is missing from R2');
     const catalog = 'body' in object ? readCatalog(await object.json()) : previous.catalog;
     if (!catalog) throw new Error('Device catalog has no usable body');
-    // Concurrent requests can finish in a different order. Keep the newest completed read.
     const uploadedAt = object.uploaded.getTime();
-    if (uploadedAt >= catalogCache.uploadedAt) {
-      const expiresAt = Date.now() + REFRESH_MS;
-      catalogCache = { catalog, etag: object.etag, uploadedAt, expiresAt, checkAfter: expiresAt };
-    }
+    if (uploadedAt < previous.uploadedAt) throw new Error('Older device catalog received');
+    const expiresAt = Date.now() + REFRESH_MS;
+    catalogCache = { catalog, etag: object.etag, uploadedAt, expiresAt, checkAfter: expiresAt };
   } catch (error) {
     console.warn('Unable to refresh device catalog:', error.message);
-    if (catalogCache === previous) catalogCache = { ...previous, checkAfter: Date.now() + RETRY_MS };
+    catalogCache = { ...previous, checkAfter: Date.now() + RETRY_MS };
   }
   return catalogCache;
 }

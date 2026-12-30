@@ -33,6 +33,7 @@ jobs:
           node-version: '22'
           package-manager-cache: false
       - run: npm ci --include=dev --ignore-scripts
+      - run: node --test test/device-catalog.test.js
       - run: npm run sync:device-models -- --publish ${{ inputs.rebuild && '--rebuild' || '' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}

@@ -1,67 +1,26 @@
+import { isIP } from 'node:net';
 import { jsonResponse } from './response.js';
 
 const HEADER_INFO_LENGTH = 256;
 const VECTOR_INDEX_COLS = 256;
 const VECTOR_INDEX_SIZE = 8;
-const XDB_IPV4_ID = 4;
-const XDB_IPV6_ID = 6;
+const INDEX_SIZE = { 4: 14, 6: 38 };
 
-function parseIPv4(str) {
-  const parts = str.split('.', 4);
-  if (parts.length !== 4) throw new Error('invalid ipv4 address');
-  const buf = new Uint8Array(4);
-  for (let i = 0; i < 4; i++) {
-    const v = parseInt(parts[i], 10);
-    if (isNaN(v) || v < 0 || v > 255) throw new Error('invalid ipv4 part');
-    buf[i] = v & 0xFF;
-  }
-  return buf;
-}
+function addressBytes(ip, version) {
+  if (version === 4) return Uint8Array.from(ip.split('.'), Number);
 
-function parseIPv6(str) {
-  const ps = str.split(':', 8);
-  if (ps.length < 3) throw new Error('invalid ipv6 address');
-  const buf = new Uint8Array(16);
-  let dcNum = 0, offset = 0;
-  for (let i = 0; i < ps.length; i++) {
-    let s = ps[i].trim();
-    if (s.length === 0) {
-      if (dcNum > 0) throw new Error('invalid ipv6: multi double colon');
-      let start = i, mi = ps.length - 1;
-      for (i++; ;) {
-        s = ps[i].trim();
-        if (s.length > 0) { i--; break; }
-        if (i >= mi) break;
-        i++;
-      }
-      dcNum = 1;
-      const padding = 8 - start - (mi - i);
-      offset += 2 * padding;
-      continue;
-    }
-    const v = parseInt(s, 16);
-    if (isNaN(v) || v < 0 || v > 0xFFFF) throw new Error('invalid ipv6 part');
-    buf[offset] = (v >> 8) & 0xFF;
-    buf[offset + 1] = v & 0xFF;
-    offset += 2;
-  }
-  return buf;
-}
+  // The URL parser normalizes embedded IPv4 octets into two hex words.
+  const literal = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
+  const [head, tail] = literal.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const bytes = new Uint8Array(16);
+  const view = new DataView(bytes.buffer);
+  left.forEach((word, i) => view.setUint16(i * 2, parseInt(word, 16)));
+  right.forEach((word, i) => view.setUint16((8 - right.length + i) * 2, parseInt(word, 16)));
 
-function parseIP(ipStr) {
-  const hasDot = ipStr.indexOf('.') > -1;
-  const hasColon = ipStr.indexOf(':') > -1;
-  if (hasDot && !hasColon) return { bytes: parseIPv4(ipStr), version: 4 };
-  if (hasColon) return { bytes: parseIPv6(ipStr), version: 6 };
-  throw new Error('invalid ip address');
-}
-
-function detectIPVersion(ip) {
-  const hasDot = ip.indexOf('.') > -1;
-  const hasColon = ip.indexOf(':') > -1;
-  if (hasDot && !hasColon) return 4;
-  if (hasColon) return 6;
-  return 0;
+  // IPv4-mapped IPv6 addresses use the IPv4 database, keeping the input version in the response.
+  return literal.startsWith('::ffff:') && right.length === 3 ? bytes.subarray(12) : bytes;
 }
 
 function ipv4Compare(ip1, buf, offset) {
@@ -98,7 +57,7 @@ function readUint32LE(buf, offset) {
 
 function search(cBuffer, ipBytes, version) {
   const compare = version === 4 ? ipv4Compare : ipv6Compare;
-  const indexSize = version === 4 ? 14 : 38;
+  const indexSize = INDEX_SIZE[version];
   const bytes = ipBytes.length;
   const dBytes = bytes << 1;
 
@@ -157,79 +116,60 @@ function formatLocation(region) {
       .replace(/省$/, '').replace(/市$/, '').trim();
     city = city.replace(/^中国/, '').replace(/市$/, '').trim();
   }
-  return [province, city].filter(Boolean).join(' ') || region.country || '';
+  const parts = [province, city].filter((part) => part && part !== '0');
+  return [...new Set(parts)].join(' ') || (region.country === '0' ? '' : region.country);
 }
 
-let v4Cache = null;
-let v6Cache = null;
-let v4Updated = '';
-let v6Updated = '';
-let v4LoadingPromise = null;
-let v6LoadingPromise = null;
-
-async function loadV4(bucket) {
-  if (v4Cache) return;
-  if (v4LoadingPromise) { await v4LoadingPromise; return; }
-  v4LoadingPromise = (async () => {
-    try {
-      const obj = await bucket.get('ip2region_v4.xdb');
-      if (obj) {
-        v4Cache = new Uint8Array(await obj.arrayBuffer());
-        v4Updated = obj.uploaded?.toISOString() || '';
-        console.log(`IPv4 xdb loaded: ${(v4Cache.length / 1024 / 1024).toFixed(2)} MB, uploaded: ${v4Updated}`);
-      } else {
-        console.error('ip2region_v4.xdb not found in R2');
-      }
-    } finally {
-      v4LoadingPromise = null;
-    }
-  })();
-  await v4LoadingPromise;
+function validateXdb(bytes, version) {
+  const start = readUint32LE(bytes, 8);
+  const end = readUint32LE(bytes, 12);
+  const indexSize = INDEX_SIZE[version];
+  const vectorEnd = HEADER_INFO_LENGTH + VECTOR_INDEX_COLS * VECTOR_INDEX_COLS * VECTOR_INDEX_SIZE;
+  if (readUint16LE(bytes, 0) !== 3 || readUint16LE(bytes, 16) !== version || readUint16LE(bytes, 18) !== 4
+      || start < vectorEnd || end < start || (end - start) % indexSize !== 0 || end + indexSize !== bytes.length) {
+    throw new Error(`Invalid or incomplete IPv${version} xdb`);
+  }
 }
 
-async function loadV6(bucket) {
-  if (v6Cache) return;
-  if (v6LoadingPromise) { await v6LoadingPromise; return; }
-  v6LoadingPromise = (async () => {
-    try {
-      const obj = await bucket.get('ip2region_v6.xdb');
-      if (obj) {
-        v6Cache = new Uint8Array(await obj.arrayBuffer());
-        v6Updated = obj.uploaded?.toISOString() || '';
-        console.log(`IPv6 xdb loaded: ${(v6Cache.length / 1024 / 1024).toFixed(2)} MB, uploaded: ${v6Updated}`);
-      } else {
-        console.error('ip2region_v6.xdb not found in R2');
-      }
-    } finally {
-      v6LoadingPromise = null;
-    }
-  })();
-  await v6LoadingPromise;
+const databases = { 4: {}, 6: {} };
+
+async function loadDatabase(bucket, version) {
+  const db = databases[version];
+  if (db.bytes) return db;
+  if (!db.loading) {
+    db.loading = (async () => {
+      const obj = await bucket.get(`ip2region_v${version}.xdb`);
+      if (!obj) throw new Error('Missing R2 object');
+      const bytes = new Uint8Array(await obj.arrayBuffer());
+      validateXdb(bytes, version);
+      db.updated = obj.uploaded?.toISOString();
+      db.bytes = bytes;
+    })().catch((error) => {
+      console.error(`Unable to load IPv${version} xdb:`, error.message);
+    }).finally(() => { db.loading = null; });
+  }
+  await db.loading;
+  return db;
 }
 
-async function warmUpDatabases(bucket) {
-  await Promise.all([loadV4(bucket), loadV6(bucket)]);
-}
-
-const IP_CACHE_CONTROL = 'public, max-age=3600';
-
-function ipResponse(data, status = 200) {
-  return jsonResponse(data, IP_CACHE_CONTROL, { status });
+function ipResponse(data, status = 200, cache = 'no-store') {
+  return jsonResponse(data, cache, { status });
 }
 
 export async function ipStatus(bucket, isHome) {
-  await warmUpDatabases(bucket);
+  const [v4, v6] = await Promise.all([loadDatabase(bucket, 4), loadDatabase(bucket, 6)]);
+  const ready = Boolean(v4.bytes && v6.bytes);
   const status = isHome
     ? { 服务: 'ip2region-api', 用法: '/api/lookup?ip=8.8.8.8' }
-    : { 状态: '正常' };
+    : { 状态: ready ? '正常' : '未就绪' };
 
   return ipResponse({
     ...status,
-    IPv4已就绪: v4Cache !== null,
-    IPv6已就绪: v6Cache !== null,
-    IPv4数据更新时间: v4Updated || '未加载',
-    IPv6数据更新时间: v6Updated || '未加载',
-  });
+    IPv4已就绪: Boolean(v4.bytes),
+    IPv6已就绪: Boolean(v6.bytes),
+    IPv4数据更新时间: v4.updated || '未加载',
+    IPv6数据更新时间: v6.updated || '未加载',
+  }, isHome || ready ? 200 : 503);
 }
 
 export async function lookupIp(request, url, env) {
@@ -252,28 +192,23 @@ export async function lookupIp(request, url, env) {
     }, 400);
   }
 
-  const version = detectIPVersion(ip);
-  if (version === 0) {
+  const version = isIP(ip);
+  if (!version || ip.includes('%')) {
     return ipResponse({ 错误: '无效IP', 说明: `无效的 IP 地址: ${ip}` }, 400);
   }
 
-  if (version === 4) {
-    await loadV4(bucket);
-  } else {
-    await loadV6(bucket);
-  }
-
-  const cBuffer = version === 6 ? v6Cache : v4Cache;
-  if (!cBuffer) {
+  const bytes = addressBytes(ip, version);
+  const dbVersion = bytes.length === 4 ? 4 : 6;
+  const db = await loadDatabase(bucket, dbVersion);
+  if (!db.bytes) {
     return ipResponse({
       错误: '服务不可用',
-      说明: `IPv${version} 数据库未加载`,
+      说明: `IPv${dbVersion} 数据库未加载`,
     }, 503);
   }
 
   try {
-    const { bytes } = parseIP(ip);
-    const regionStr = search(cBuffer, bytes, version);
+    const regionStr = search(db.bytes, bytes, dbVersion);
     const region = parseRegion(regionStr);
 
     return ipResponse({
@@ -286,8 +221,8 @@ export async function lookupIp(request, url, env) {
       国家代码: region?.code || '',
       位置: formatLocation(region),
       原始数据: regionStr,
-    });
-  } catch (e) {
-    return ipResponse({ 错误: '查询失败', 说明: e.message }, 500);
+    }, 200, authToken ? 'no-store' : 'public, max-age=3600');
+  } catch {
+    return ipResponse({ 错误: '查询失败', 说明: 'IP 数据查询异常' }, 500);
   }
 }
