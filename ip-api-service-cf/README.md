@@ -1,12 +1,12 @@
 # rituxip
 
-Cloudflare Worker `rituxip` 的正式地址为 `https://dyna.qzz.io`。IN 继续使用 `https://rituxi.dpdns.org`，两个域名指向同一生产 Worker。
+小程序通过 `https://dyna.qzz.io` 校时、查机型。IN 通过 `https://rituxi.dpdns.org` 查 IP 归属地。两个域名指向同一个 Cloudflare Worker。
 
 ## 接口
 
 ### IP 归属地
 
-`GET /api/lookup?ip=113.118.113.77`，支持 IPv4 和 IPv6。
+[`GET /api/lookup?ip=113.118.113.77`](https://rituxi.dpdns.org/api/lookup?ip=113.118.113.77) 支持 IPv4 和 IPv6。
 
 ```json
 {
@@ -22,19 +22,23 @@ Cloudflare Worker `rituxip` 的正式地址为 `https://dyna.qzz.io`。IN 继续
 }
 ```
 
-无效地址返回 `400`，对应的 IP 库无法加载时返回 `503`。IPv4 映射地址（如 `::ffff:113.118.113.77`）按 IPv4 查询，响应保留原地址和版本 6。`位置` 去掉省市的重复项和占位符 `0`，原始字段保持不变。
+IN 优先读取 `位置`，该字段会去掉重复的省市名和占位符 `0`。IPv4 映射地址（如 `::ffff:113.118.113.77`）查 IPv4 库，响应保留原地址和版本 6。
 
-公开查询成功时缓存 1 小时，鉴权模式和错误响应使用 `no-store`。若配置 `AUTH_TOKEN`，可通过 `Authorization: Bearer <token>` 或 `token` 参数鉴权。IN 当前调用不带 token，优先读取 `位置`，生产发布沿用现有鉴权配置。
+地址缺失或无效返回 `400`，对应的库不可用返回 `503`。公开查询成功可缓存 1 小时，错误和鉴权响应均为 `no-store`。
 
-`GET /api/health` 和 `GET /` 会预加载两份 xdb，并返回当前实例的就绪状态和文件上传时间，响应不缓存。任一份缺失、格式错误或读取失败时，健康检查返回 `503` 和“未就绪”。另一份正常的库仍可查询。首页保留 `200` 和使用说明。
+IN 当前不带凭据。启用 `AUTH_TOKEN` 前，先让调用方传入 `Authorization: Bearer <token>` 或 `token` 参数。鉴权失败返回 `401`。
+
+### 健康检查
+
+监控用 [`GET /api/health`](https://rituxi.dpdns.org/api/health)。任一 IP 库加载失败时，健康检查返回 `503`，首页 `GET /` 仍返回 `200`，已就绪的库仍可查询。两个入口均加载 IPv4 和 IPv6 库，显示当前实例的就绪状态和文件上传时间，响应不缓存。
 
 ### 台北日期与时间戳
 
-`GET /api/time` 返回 `{"ok":true,"unixMs":1794499200000,"date":"2026-11-13"}`。时间戳与日期来自同一时刻，`date` 为 `Asia/Taipei` 的 `YYYY-MM-DD`。响应为 `Cache-Control: no-store`。
+[`GET /api/time`](https://dyna.qzz.io/api/time) 返回 `{"ok":true,"unixMs":1794499200000,"date":"2026-11-13"}`。`date` 是 `unixMs` 对应的台北日期（`Asia/Taipei`），响应不缓存。
 
 ### 手机商品名
 
-`GET /api/device-model?brand=Apple&model=iPhone17%2C1`。两个参数各传一次，去除首尾空白并忽略大小写后按完整值匹配。品牌别名以字典为准。
+[`GET /api/device-model?brand=Apple&model=iPhone17%2C1`](https://dyna.qzz.io/api/device-model?brand=Apple&model=iPhone17%2C1)。品牌和型号各传一次，去除首尾空白、忽略大小写后完整匹配。
 
 | HTTP | 场景 | 响应 | 缓存 |
 | --- | --- | --- | --- |
@@ -43,17 +47,17 @@ Cloudflare Worker `rituxip` 的正式地址为 `https://dyna.qzz.io`。IN 继续
 | 400 | 缺参、空值或重复参数 | `{"ok":false,"matched":false,"displayName":null,"error":"invalid_parameters"}` | `no-store` |
 | 503 | R2 字典不可用，且当前实例无可用缓存 | `{"ok":false,"matched":false,"displayName":null,"error":"catalog_unavailable"}` | `no-store` |
 
-时间和机型接口公开，仅接受 `GET`，其他方法返回 `405` 和 `Allow: GET`。
+校时和机型接口公开，仅接受 `GET`。其他方法到达 Worker 时返回 `405` 和 `Allow: GET`。
 
 ## Cloudflare WAF（2026-12-27）
 
-`dyna.qzz.io` 和 `rituxi.dpdns.org` 各自在同名站点维护 `rituxip_routes_v1`。仅保留首页、健康检查、校时、机型和 IP 查询的 GET、HEAD、OPTIONS，以及证书和 Cloudflare 保留路径。接口自身的方法校验继续生效，新增路由时检查两个站点。
+新增路由时检查两个站点各自的 `rituxip_routes_v1`。规则放行上述接口的 GET、HEAD、OPTIONS，以及证书和 Cloudflare 保留路径。
 
-`dyna.qzz.io` 的 `rituxip_public_v1` 合计校时和机型 GET。同一边缘节点的同一 IP 在 10 秒内超过 120 次时，拦截匹配的请求 10 秒。IN 使用的 `rituxi.dpdns.org/api/lookup` 不计入。回退时只暂停目标站点的对应规则。
+`dyna.qzz.io` 的 `rituxip_public_v1` 合并统计校时和机型 GET。同一边缘节点上，同一 IP 在 10 秒内超过 120 次则拦截 10 秒。IN 的 IP 查询不计入。回退时只暂停目标站点的对应规则。
 
 ## 本地检查与发布
 
-在 `ip-api-service-cf` 目录使用 Node.js 22.19 或更高版本。
+以下命令在 `ip-api-service-cf` 执行，使用 Node.js 22.19 或更高版本。
 
 ```powershell
 npm ci
@@ -61,50 +65,56 @@ npm test
 npx wrangler deploy --dry-run
 ```
 
-两个自定义域名在 Cloudflare 的 `rituxip` 域名设置中管理。`wrangler.toml` 保持 `workers.dev` 和预览入口关闭。Git 自动发布的项目根目录为 `ip-api-service-cf`。手动发布前用 `npx wrangler whoami` 确认账号，再运行 `npx wrangler deploy`。发布后检查新域名的三个接口和旧域名的 IP 查询。
+Git 自动发布根目录为 `ip-api-service-cf`。自定义域名由 Cloudflare 管理，`workers.dev` 和预览入口已关闭。手动发布前用 `npx wrangler whoami` 确认账号，再运行 `npx wrangler deploy`。发布后用上方接口链接验证两个域名。
 
-Cloudflare 缓存规则若覆盖了响应头，需要让 `/api/time` 绕过缓存。机型接口的缓存键须包含 `brand` 和 `model`。 [Cloudflare 缓存规则](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/)
+[Cloudflare 缓存规则](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/) 应保留 `no-store`，机型查询的缓存键须包含 `brand` 和 `model`。
 
 ## 数据维护
 
+两个任务只在默认分支运行，支持手动触发。共用 R2 桶 `ip2region-db` 和仓库密钥 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_API_TOKEN`（R2 读写）。
+
+| 任务与日志 | 计划时间（台北） | Worker 何时读取新数据 |
+| --- | --- | --- |
+| [Update IP Database](https://github.com/Rituxi/IP2/actions/workflows/update-data.yml) | 每周一 11:00 | 每个实例首次加载对应库时，已加载的库不自动刷新 |
+| [Update Device Models](https://github.com/Rituxi/IP2/actions/workflows/update-device-models.yml) | 每天 10:17 | 首次查询时加载，缓存 5 分钟，到期后下次查询再检查更新 |
+
 ### IP 数据
 
-`.github/workflows/update-data.yml` 每周一台北时间 11:00 计划检查 ip2region 上游，也可在默认分支手动触发。有更新时，按同一上游提交下载两份 xdb，核对格式、地址类型和索引长度，并用 Worker 分别试查。校验和接口测试通过后，使用锁定版本的 Wrangler 上传到 `ip2region-db`。两份都上传成功后才更新 `.last-commit`。
+上游提交变化时，任务下载同一版本的两份 xdb。校验、试查和接口测试通过后依次上传，两份都成功才更新 [`.last-commit`](../.last-commit)。若第二份上传失败，重跑任务后核对新实例的两项上传时间。
 
-手动更新时，下载新的 xdb 到当前目录的 `data/`，在确认目标账号后上传。Worker 在下次冷启动时读取新对象，可通过 `/api/health` 查看上传时间。 [ip2region 数据](https://github.com/lionsoul2014/ip2region/tree/master/data)
+手动上传时，将同一版本的 [ip2region 数据](https://github.com/lionsoul2014/ip2region/tree/master/data) 放入当前目录的 `data/`，确认账号后用 PowerShell 7 执行。
 
 ```powershell
-node scripts/validate-ip-data.js data
-npx wrangler r2 object put ip2region-db/ip2region_v4.xdb --file data/ip2region_v4.xdb --remote
+node scripts/validate-ip-data.js data &&
+npx wrangler r2 object put ip2region-db/ip2region_v4.xdb --file data/ip2region_v4.xdb --remote &&
 npx wrangler r2 object put ip2region-db/ip2region_v6.xdb --file data/ip2region_v6.xdb --remote
 ```
 
 ### 手机型号字典
 
-GitHub Actions 的 `Update Device Models` 每天台北时间 10:17 检查 `models.csv`。上游有更新且校验通过后，才替换 `ip2region-db` 中的 `device-models/mobilemodels.json`。字典记录来源提交、许可、覆盖量和最后成功发布时间。同步失败时保留上一份正常字典，详情见 Actions 日志。可手动运行，勾选 `rebuild` 可用同一版本重新生成。 [Update Device Models](https://github.com/Rituxi/IP2/actions/workflows/update-device-models.yml)
+仓库变量 `MOBILEMODELS_PRODUCTION_ENABLED=true` 开启同步，Worker 变量 `MOBILEMODELS_ENABLED="true"` 开启 R2 读取。
 
-任务用 GitHub Actions 自带的只读 `GITHUB_TOKEN` 依次查询版本和许可。仅 GitHub API 收到该凭据。遇到明确的限流响应，每个请求最多等 90 秒、重试一次。等待时间过长、重试仍失败或许可变更时，任务报错并保留原字典。本地校验可不设凭据。
+- `models.csv` 版本未变时日志显示 `Unchanged`。手动勾选 `rebuild` 可强制重建。
+- 字典测试、许可、格式和覆盖量校验通过后才发布 `device-models/mobilemodels.json`，日志显示 `Published`。
+- 只读 `GITHUB_TOKEN` 仅发给 GitHub API。遇到明确限流，每个请求最多等待 90 秒、重试一次。超限或重试失败则保留原字典。
+- 同一实例的并发查询共用一次读取。读取失败时沿用旧字典，响应不缓存，30 秒后有请求再试。无旧字典时返回 `503`。
 
-生产配置使用 `MOBILEMODELS_ENABLED = "true"`，GitHub 仓库变量 `MOBILEMODELS_PRODUCTION_ENABLED` 设为 `true`。IP 和机型同步共用 `CLOUDFLARE_ACCOUNT_ID` 和有 R2 读写权限的 `CLOUDFLARE_API_TOKEN`。机型任务先运行字典测试，再执行同步。Worker 按需读取机型字典，每 5 分钟检查更新，同一实例的并发查询共用一次读取。读取失败时沿用实例内的旧字典，响应禁止缓存，30 秒后重试。更新字典无需重新部署 Worker。
+本地用 `npm run sync:device-models -- --validate` 校验上游，不写 R2。末尾可追加输出文件路径。
 
-字典只导入手机，按完整型号匹配。`V2408A` 可用 `vivo` 或 `iQOO` 查询。已知等价的中英文名合并，有多个候选时返回未命中。 [小米智利监管列表](https://www.mi.com/cl/regulatoryinfo/subtel/) · [Motorola 合规声明](https://en-emea.support.motorola.com/app/answers/detail/a_id/167829/p/11132)
+只导入手机，合并已确认等价的中英文名。`V2408A` 可用 `vivo` 或 `iQOO` 查询。R2 标记为歧义的型号保持未命中。参考[小米智利监管列表](https://www.mi.com/cl/regulatoryinfo/subtel/)和 [Motorola 合规声明](https://en-emea.support.motorola.com/app/answers/detail/a_id/167829/p/11132)。
 
-内置字典补充上游缺少的型号。内置 iPhone 字典来自 AppleDB（MIT），可用 `npm run update:device-models` 重建。安卓条目的来源和许可见 `src/device-models/android.json`。 [AppleDB 许可](src/device-models/LICENSE-AppleDB.txt) · [LineageOS Wiki 许可声明](https://github.com/LineageOS/lineage_wiki/blob/f33424ecc81eb1125a433419cb88ef4a5fa7f8ca/_includes/layout/footer.html)
+内置字典补充缺失型号。iPhone 数据来自 [AppleDB（MIT）](src/device-models/LICENSE-AppleDB.txt)，用 `npm run update:device-models` 重建。安卓来源与许可见 [android.json](src/device-models/android.json) 和 [LineageOS Wiki](https://github.com/LineageOS/lineage_wiki/blob/f33424ecc81eb1125a433419cb88ef4a5fa7f8ca/_includes/layout/footer.html)。
 
 #### 数据许可
 
-`MobileModels-csv` 及其上游采用 **CC BY-NC-SA 4.0**。非商业使用需保留署名、来源与许可链接，并注明改编。分享改编字典时沿用相同许可。商业用途需另获授权。同步会检查上游和对应 CSV 版本的许可，发现变化就保留现有字典。 [CSV 仓库许可](https://github.com/KHwang9883/MobileModels-csv/blob/main/LICENSE) · [许可全文](https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode.en)
-
-本地运行 `npm run sync:device-models -- --validate` 可检查真实上游。要测试本地 R2，可在 `--validate` 后传入 `.wrangler/` 下的字典输出路径。
+KHwang9883 的 [MobileModels-csv](https://github.com/KHwang9883/MobileModels-csv/blob/main/LICENSE) 及其上游采用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode.en)。使用该字典时，响应头 `Link` 提供来源和许可链接。界面须保留署名、来源和许可链接，注明改编。分享改编字典须沿用相同许可，商用需另获授权。上游主分支或目标 CSV 版本的许可变更时，任务停止更新。
 
 ## 微信小程序接入
 
-在微信后台的 `request` 合法域名加入 `https://dyna.qzz.io`。
+将 `https://dyna.qzz.io` 加入微信 `request` 合法域名。校时需核对 `date` 与 `unixMs` 对应的台北日期一致。
 
-- IP 归属地 [https://dyna.qzz.io/api/lookup?ip=113.118.113.77](https://dyna.qzz.io/api/lookup?ip=113.118.113.77)
-- 可信日期 [https://dyna.qzz.io/api/time](https://dyna.qzz.io/api/time)
-- 手机商品名 [https://dyna.qzz.io/api/device-model?brand=vivo&model=V2408A](https://dyna.qzz.io/api/device-model?brand=vivo&model=V2408A)
+云备份页只查询手机品牌和型号，兼容 `device.brand`、`device.model` 和旧字段 `device_brand`、`device_model`。参数按 URL 编码，不发送账号或备份内容。
 
-时间请求成功后读取 `date` 和 `unixMs`，沿用原有超时和回退。历史备份按每条快照的 `device.brand`、`device.model`（兼容 `device_brand`、`device_model`）异步查询，对参数做 URL 编码。请求成功且 `matched: true` 时，核对当前账号、快照和型号后更新显示，保留系统标签。失败、超时或未命中时保留原显示。查询不阻塞备份和恢复，原始型号和设备身份继续使用原字段。使用 MobileModels 的界面保留来源与许可署名，API 的 `Link` 响应头提供来源和许可链接。
+仅当 `matched: true` 且账号、快照和型号仍一致时更新显示，保留系统标签和原始设备标识。失败或未命中时保留原显示。
 
-接入后用真机验证可信日期和不同来源设备的历史备份，确认查询失败时仍可备份和恢复。
+真机验收时检查校时和不同设备的历史备份，确认机型查询失败时仍能备份和恢复。
