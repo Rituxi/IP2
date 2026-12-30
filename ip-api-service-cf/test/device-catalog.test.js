@@ -105,9 +105,9 @@ test('sync publishes one validated R2 object and preserves it on upstream, schem
       return stored ? Response.json(stored) : new Response(null, { status: 404 });
     }
     if (url.startsWith('https://api.github.com/')) {
-      assert.equal(options.headers, undefined);
+      assert.equal(options.headers.Authorization, 'Bearer github-test-token');
       if (url.includes('/commits?')) return Response.json([{ sha: revision }]);
-      if (url.endsWith('/contents/LICENSE?ref=main')) return Response.json({ sha: license });
+      if (url.endsWith('/contents/LICENSE?ref=main')) return Response.json({ sha: LICENSE_BLOB });
       assert.ok(url.endsWith(`/contents/LICENSE?ref=${revision}`));
       return Response.json({ sha: license });
     }
@@ -117,7 +117,7 @@ test('sync publishes one validated R2 object and preserves it on upstream, schem
     return csvResponse();
   };
   const store = r2CatalogStore('0'.repeat(32), 'test-token', fetcher);
-  const options = { store, fetcher, now: () => START };
+  const options = { store, fetcher, githubToken: 'github-test-token', now: () => START };
 
   assert.equal((await syncCatalog(options)).updated, true);
   assert.equal(stored.source.revision, REVISION);
@@ -131,7 +131,7 @@ test('sync publishes one validated R2 object and preserves it on upstream, schem
 
   revision = NEXT_REVISION;
   license = 'c'.repeat(40);
-  await assert.rejects(syncCatalog(options), /license changed/);
+  await assert.rejects(syncCatalog(options), new RegExp('license changed at ' + NEXT_REVISION));
   license = LICENSE_BLOB;
   const goodCsvResponse = csvResponse;
   csvResponse = () => new Response(null, { status: 503 });
@@ -166,6 +166,63 @@ test('sync publishes one validated R2 object and preserves it on upstream, schem
   assert.equal((await syncCatalog(options)).updated, true);
   assert.equal(stored.source.revision, NEXT_REVISION);
   assert.equal(puts, 5);
+});
+
+test('version and license checks honor GitHub rate limits even when the catalog is unchanged', async (t) => {
+  t.mock.method(Date, 'now', () => START.getTime());
+  const previous = { source: { revision: REVISION } };
+  const waits = [];
+  const paths = [];
+  const responses = [
+    new Response(null, { status: 403, headers: {
+      'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(START.getTime() / 1000 + 10),
+    } }),
+    Response.json([{ sha: REVISION }]),
+    new Response(null, { status: 403, headers: { 'retry-after': '5' } }),
+    Response.json({ sha: LICENSE_BLOB }),
+  ];
+  const result = await syncCatalog({
+    store: { read: () => previous, write: () => assert.fail('Unexpected catalog write') },
+    wait: (ms) => waits.push(ms),
+    fetcher: async (url, options) => {
+      assert.equal(options.headers, undefined);
+      paths.push(url.split('/MobileModels-csv/')[1]);
+      return responses.shift();
+    },
+  });
+  assert.deepEqual(result, { updated: false, catalog: previous });
+  assert.deepEqual(waits, [11_000, 5_000]);
+  const version = 'commits?sha=main&path=models.csv&per_page=1';
+  const license = 'contents/LICENSE?ref=main';
+  assert.deepEqual(paths, [version, version, license, license]);
+  await assert.rejects(syncCatalog({
+    store: { read: () => previous, write: () => assert.fail('Unexpected catalog write') },
+    fetcher: async (url) => url.endsWith(version)
+      ? Response.json([{ sha: REVISION }]) : Response.json({ sha: 'c'.repeat(40) }),
+  }), /license changed at main/);
+});
+
+test('GitHub access denial and sustained throttling stop before downloading or publishing', async () => {
+  for (const [response, expectedWaits] of [
+    [() => Response.json({ message: 'Forbidden' }, { status: 403 }), []],
+    [() => new Response(null, { status: 429, headers: { 'retry-after': '3600' } }), []],
+    [() => Response.json({ message: 'You have exceeded a secondary rate limit.' }, { status: 403 }), [60_000]],
+    [() => new Response(null, { status: 429, headers: { 'retry-after': '3' } }), [3_000]],
+  ]) {
+    const waits = [];
+    let attempts = 0;
+    await assert.rejects(syncCatalog({
+      store: { read: () => null, write: () => assert.fail('Unexpected catalog write') },
+      wait: (ms) => waits.push(ms),
+      fetcher: async (url) => {
+        assert.match(url, /\/commits\?/);
+        attempts++;
+        return response();
+      },
+    }), /Checking MobileModels version failed \(HTTP (403|429)\)/);
+    assert.deepEqual(waits, expectedWaits);
+    assert.equal(attempts, 1 + expectedWaits.length);
+  }
 });
 
 test('Worker lazily checks R2, refreshes cached data and keeps the last good version on failure', async (t) => {

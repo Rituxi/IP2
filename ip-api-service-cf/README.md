@@ -80,6 +80,8 @@ npx wrangler r2 object put ip2region-db/ip2region_v6.xdb --file data/ip2region_v
 
 GitHub Actions 的 `Update Device Models` 每天台北时间 10:17 检查 `models.csv`。上游有更新且校验通过后，才替换 `ip2region-db` 中的 `device-models/mobilemodels.json`。字典记录来源提交、许可、覆盖量和最后成功发布时间。同步失败时保留上一份正常字典，详情见 Actions 日志。可手动运行，勾选 `rebuild` 可用同一版本重新生成。 [Update Device Models](https://github.com/Rituxi/IP2/actions/workflows/update-device-models.yml)
 
+任务用 GitHub Actions 自带的只读 `GITHUB_TOKEN` 依次查询版本和许可。仅 GitHub API 收到该凭据。遇到明确的限流响应，每个请求最多等 90 秒、重试一次。等待时间过长、重试仍失败或许可变更时，任务报错并保留原字典。本地校验可不设凭据。
+
 生产配置使用 `MOBILEMODELS_ENABLED = "true"`，GitHub 仓库变量 `MOBILEMODELS_PRODUCTION_ENABLED` 设为 `true`。IP 和机型同步共用 `CLOUDFLARE_ACCOUNT_ID` 和有 R2 读写权限的 `CLOUDFLARE_API_TOKEN`。Worker 按需读取机型字典，每 5 分钟检查更新。读取失败时沿用实例内的旧字典，响应禁止缓存，30 秒后重试。更新字典无需重新部署 Worker。
 
 字典只导入手机，按完整型号匹配。`V2408A` 可用 `vivo` 或 `iQOO` 查询。已知等价的中英文名合并，有多个候选时返回未命中。 [小米智利监管列表](https://www.mi.com/cl/regulatoryinfo/subtel/) · [Motorola 合规声明](https://en-emea.support.motorola.com/app/answers/detail/a_id/167829/p/11132)

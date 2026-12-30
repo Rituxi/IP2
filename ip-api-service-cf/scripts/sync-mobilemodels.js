@@ -1,12 +1,13 @@
 import { writeFile } from 'node:fs/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parse } from 'csv-parse/sync';
 import {
   CATALOG_KEY, CATALOG_LICENSE, CATALOG_SCHEMA_VERSION, CATALOG_SOURCE, SUB_BRAND_PARENTS, normalizeModelKey, readCatalog,
 } from '../src/device-catalog.js';
 
-const COMMIT_URL = `https://api.github.com/repos/${CATALOG_SOURCE}/commits?sha=main&path=models.csv&per_page=1`;
-const LICENSE_URL = `https://api.github.com/repos/${CATALOG_SOURCE}/contents/LICENSE?ref=`;
+const GITHUB_API = `https://api.github.com/repos/${CATALOG_SOURCE}/`;
+const MAX_GITHUB_RETRY_SECONDS = 90;
 const REVIEWED_LICENSE_BLOB = 'bfef380bf7d9cb74ec9ba533b37c3fbeef3bdc09';
 const CSV_COLUMNS = ['model', 'dtype', 'brand', 'brand_title', 'code_alias', 'model_name', 'ver_name', 'source_file'];
 const MIN_PHONE_ROWS = 5_000;
@@ -148,26 +149,58 @@ async function checkedFetch(fetcher, url, operation, options = {}) {
   return response;
 }
 
-async function verifyLicense(fetcher, ref) {
-  const response = await checkedFetch(fetcher, LICENSE_URL + ref, 'Checking MobileModels license');
-  const license = await response.json();
+async function githubRetrySeconds(response) {
+  if (response.status !== 403 && response.status !== 429) return 0;
+  const retryAfter = response.headers.get('retry-after');
+  const exhausted = response.headers.get('x-ratelimit-remaining') === '0';
+  if (response.status === 403 && !retryAfter && !exhausted) {
+    const error = await response.json().catch(() => null);
+    if (!/rate limit/i.test(error?.message)) return 0;
+  }
+  const reset = exhausted ? Number(response.headers.get('x-ratelimit-reset')) : 0;
+  const untilReset = reset ? Math.max(1, reset - Math.floor(Date.now() / 1000) + 1) : 0;
+  // GitHub asks clients to wait at least one minute for an unspecified secondary limit.
+  return Math.max(untilReset, Number(retryAfter)) || 60;
+}
+
+function mobileModelsApi(fetcher, token, wait) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+  return async (path, operation) => {
+    const url = GITHUB_API + path;
+    for (let attempt = 1; ; attempt++) {
+      const response = await fetcher(url, { headers, redirect: 'error', signal: AbortSignal.timeout(30_000) });
+      if (response.ok) return response.json();
+      const delay = await githubRetrySeconds(response);
+      const message = `${operation} failed (HTTP ${response.status})`;
+      if (!delay) throw new Error(message);
+      if (attempt >= 2 || delay > MAX_GITHUB_RETRY_SECONDS) {
+        throw new Error(`${message}: GitHub rate limit, retry after ${delay}s`);
+      }
+      console.warn(`${message}: GitHub rate limit, retrying once in ${delay}s`);
+      await wait(delay * 1000);
+    }
+  };
+}
+
+async function verifyLicense(api, ref) {
+  const license = await api('contents/LICENSE?ref=' + ref, 'Checking MobileModels license');
   if (license.sha !== REVIEWED_LICENSE_BLOB) throw new Error(`MobileModels license changed at ${ref}; review it before updating`);
 }
 
-export async function syncCatalog({ store, rebuild = false, fetcher = fetch, now = () => new Date() } = {}) {
+export async function syncCatalog({
+  store, rebuild = false, fetcher = fetch, githubToken, wait = sleep, now = () => new Date(),
+} = {}) {
   const previous = await store?.read();
-  const [commitResponse] = await Promise.all([
-    checkedFetch(fetcher, COMMIT_URL, 'Checking MobileModels version'),
-    verifyLicense(fetcher, 'main'),
-  ]);
-  const commits = await commitResponse.json();
+  const api = mobileModelsApi(fetcher, githubToken, wait);
+  const commits = await api('commits?sha=main&path=models.csv&per_page=1', 'Checking MobileModels version');
   const revision = commits?.[0]?.sha;
   if (typeof revision !== 'string' || !/^[a-f0-9]{40}$/.test(revision)) {
     throw new Error('MobileModels returned an invalid commit SHA');
   }
+  await verifyLicense(api, 'main');
   if (previous?.source.revision === revision && !rebuild) return { updated: false, catalog: previous };
 
-  await verifyLicense(fetcher, revision);
+  await verifyLicense(api, revision);
   const csvUrl = `https://raw.githubusercontent.com/${CATALOG_SOURCE}/${revision}/models.csv`;
   const csvResponse = await checkedFetch(fetcher, csvUrl, 'Downloading MobileModels CSV');
   const bytes = await csvResponse.arrayBuffer();
@@ -218,6 +251,7 @@ async function main([mode, output]) {
   }
   const { updated, catalog } = await syncCatalog({
     store,
+    githubToken: process.env.GITHUB_TOKEN,
     rebuild: mode === '--publish' && output === '--rebuild',
   });
   if (mode === '--validate' && output) await writeFile(output, JSON.stringify(catalog), 'utf8');
